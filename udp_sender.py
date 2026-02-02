@@ -26,7 +26,7 @@ def udp_lidar_sender(laptop_ip, send_port=5005, receive_port=5006, duration_seco
     acked_seqs = set()  # Track which sequences have been acknowledged
     running = [True]
 
-    # Track unacked frames for retransmission: {seq: (data, send_time, retry_count)}
+    # Track unacked frames: {seq: (data, original_send_time, last_send_time, retry_count)}
     pending_frames = {}
     retransmit_count = [0]
 
@@ -37,7 +37,7 @@ def udp_lidar_sender(laptop_ip, send_port=5005, receive_port=5006, duration_seco
                 # Drain all available ACKs
                 while True:
                     try:
-                        receive_sock.settimeout(0.001)  # Quick poll
+                        receive_sock.settimeout(0.0005)  # 0.5ms poll
                         ack_data, _ = receive_sock.recvfrom(1024)
                         receive_time = time.time()
                         ack_seq = np.frombuffer(ack_data, dtype=np.int32)[0]
@@ -47,17 +47,18 @@ def udp_lidar_sender(laptop_ip, send_port=5005, receive_port=5006, duration_seco
                                 acked_seqs.add(ack_seq)
                                 acks_received[0] += 1
 
-                                # Calculate latency and remove from pending
+                                # Calculate latency from original send time
                                 if ack_seq in pending_frames:
-                                    _, send_time, _ = pending_frames[ack_seq]
-                                    rtt = (receive_time - send_time) * 1000
-                                    latencies.append(rtt / 2)
+                                    _, orig_time, _, _ = pending_frames[ack_seq]
+                                    rtt = (receive_time - orig_time) * 1000
+                                    if rtt > 0:  # Sanity check
+                                        latencies.append(rtt / 2)
                                     del pending_frames[ack_seq]
                     except socket.timeout:
                         break  # No more ACKs available right now
             except Exception:
                 pass
-            time.sleep(0.001)  # Brief sleep before next drain cycle
+            time.sleep(0.0005)  # 0.5ms sleep before next drain cycle
 
     # Start ACK receiver thread
     ack_thread = threading.Thread(target=ack_receiver_thread, daemon=True)
@@ -68,7 +69,7 @@ def udp_lidar_sender(laptop_ip, send_port=5005, receive_port=5006, duration_seco
     frame_time = 1/30
     next_frame_time = start_time
     last_print = 0
-    retransmit_timeout = 0.05  # 50ms before retransmit
+    retransmit_timeout = 0.015  # 15ms before retransmit
 
     try:
         while (time.time() - start_time) < duration_seconds:
@@ -87,7 +88,7 @@ def udp_lidar_sender(laptop_ip, send_port=5005, receive_port=5006, duration_seco
                 send_sock.sendto(data_bytes, (laptop_ip, send_port))
 
                 with lock:
-                    pending_frames[frame_count] = (data_bytes, send_time, 0)
+                    pending_frames[frame_count] = (data_bytes, send_time, send_time, 0)
 
                 frame_count += 1
                 next_frame_time += frame_time
@@ -95,17 +96,17 @@ def udp_lidar_sender(laptop_ip, send_port=5005, receive_port=5006, duration_seco
             # Check for frames that need retransmission
             with lock:
                 frames_to_retransmit = []
-                for seq, (data, send_time, retries) in list(pending_frames.items()):
-                    if current_time - send_time > retransmit_timeout and retries < max_retries:
-                        frames_to_retransmit.append((seq, data, retries))
+                for seq, (data, orig_time, last_time, retries) in list(pending_frames.items()):
+                    if current_time - last_time > retransmit_timeout and retries < max_retries:
+                        frames_to_retransmit.append((seq, data, orig_time, retries))
 
-                for seq, data, retries in frames_to_retransmit:
+                for seq, data, orig_time, retries in frames_to_retransmit:
                     send_sock.sendto(data, (laptop_ip, send_port))
-                    pending_frames[seq] = (data, current_time, retries + 1)
+                    pending_frames[seq] = (data, orig_time, current_time, retries + 1)
                     retransmit_count[0] += 1
 
                 # Clean up frames that exceeded max retries
-                old_seqs = [seq for seq, (_, t, r) in pending_frames.items()
+                old_seqs = [seq for seq, (_, _, t, r) in pending_frames.items()
                            if r >= max_retries and (current_time - t) > 0.5]
                 for seq in old_seqs:
                     del pending_frames[seq]

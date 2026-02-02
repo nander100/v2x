@@ -33,13 +33,14 @@ def udp_lidar_receiver(receive_port=5005, send_port=5006, timeout_seconds=1.0):
         """Dedicated thread to send ACKs without blocking receive"""
         while running[0]:
             try:
+                # Drain and send all queued ACKs
                 while ack_queue:
                     seq_num = ack_queue.popleft()
                     ack = np.array([seq_num], dtype=np.int32)
                     send_sock.sendto(ack.tobytes(), sender_addr)
             except Exception:
                 pass
-            time.sleep(0.0005)  # 0.5ms sleep
+            time.sleep(0.0001)  # 0.1ms sleep for faster ACK response
 
     # Start ACK sender thread
     ack_thread = threading.Thread(target=ack_sender_thread, daemon=True)
